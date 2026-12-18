@@ -1,0 +1,30 @@
+# Build artifacts
+build/
+Debug/
+Release/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.su
+*.cyc
+
+# STM32CubeIDE local workspace / generated metadata
+.settings/
+*.launch
+.mxproject
+
+# OS & Python caches
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# Keep STM32CubeIDE .project and .cproject tracked in Git
+!.project
+!.cproject
