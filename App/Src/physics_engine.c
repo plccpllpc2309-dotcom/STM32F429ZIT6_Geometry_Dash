@@ -330,7 +330,6 @@ static void Physics_CheckObjectsSubstep(const gd_level_meta_t *meta)
     int32_t px = Q16_TO_INT(p->x);
     int32_t py = Q16_TO_INT(p->y);
     gd_rect_t p_outer = { px + 1, py + 1, 14, 14 };
-    int32_t sign = (p->gravity == GD_GRAVITY_DOWN) ? 1 : -1;
 
     while ((g_next_obj_idx < meta->object_count) &&
            ((int32_t)meta->objects[g_next_obj_idx].x_px < (px - 64))) {
@@ -383,6 +382,7 @@ static void Physics_CheckObjectsSubstep(const gd_level_meta_t *meta)
         }
 
         /* Interactive triggers & spikes */
+        bool vf = (o->flags & 0x02U) != 0U;
         gd_rect_t hb = { (int32_t)o->x_px, (int32_t)o->y_px, 16, 16 };
         switch (type) {
             case OBJ_SHIP_PORTAL:
@@ -397,22 +397,22 @@ static void Physics_CheckObjectsSubstep(const gd_level_meta_t *meta)
                 hb = (gd_rect_t){ (int32_t)o->x_px - 2, (int32_t)o->y_px - 2, 20, 20 };
                 break;
             case OBJ_YELLOW_PAD:
-                hb = (gd_rect_t){ (int32_t)o->x_px + 2, (int32_t)o->y_px + 12, 12, 4 };
+                hb = (gd_rect_t){ (int32_t)o->x_px + 2, (int32_t)o->y_px + (vf ? 0 : 12), 12, 4 };
                 break;
             case OBJ_COIN:
                 hb = (gd_rect_t){ (int32_t)o->x_px - 3, (int32_t)o->y_px - 3, 22, 22 };
                 break;
             case OBJ_SPIKE_V:
-                hb = (gd_rect_t){ (int32_t)o->x_px + 7, (int32_t)o->y_px + 6, 2, 6 };
+                hb = (gd_rect_t){ (int32_t)o->x_px + 7, (int32_t)o->y_px + (vf ? 4 : 7), 2, 5 };
                 break;
             case OBJ_SPIKE_H:
                 hb = (gd_rect_t){ (int32_t)o->x_px + 5, (int32_t)o->y_px + 7, 6, 2 };
                 break;
             case OBJ_HALF_SPIKE_V:
-                hb = (gd_rect_t){ (int32_t)o->x_px + 6, (int32_t)o->y_px + 11, 4, 3 };
+                hb = (gd_rect_t){ (int32_t)o->x_px + 6, (int32_t)o->y_px + (vf ? 2 : 11), 4, 3 };
                 break;
             case OBJ_GROUND_SPIKE_V:
-                hb = (gd_rect_t){ (int32_t)o->x_px + 6, (int32_t)o->y_px + 12, 4, 4 };
+                hb = (gd_rect_t){ (int32_t)o->x_px + 6, (int32_t)o->y_px + (vf ? 0 : 12), 4, 4 };
                 break;
             default:
                 continue;
@@ -421,6 +421,8 @@ static void Physics_CheckObjectsSubstep(const gd_level_meta_t *meta)
         if (!Physics_RectOverlap(&p_outer, &hb)) {
             continue;
         }
+
+        int32_t sign = (p->gravity == GD_GRAVITY_DOWN) ? 1 : -1;
 
         switch (type) {
             case OBJ_SPIKE_V:
@@ -454,14 +456,22 @@ static void Physics_CheckObjectsSubstep(const gd_level_meta_t *meta)
 
             case OBJ_BLUE_GRAV_PORTAL:
                 if (!Physics_ObjIsUsed(i)) {
-                    p->gravity = GD_GRAVITY_DOWN;
+                    if (p->gravity != GD_GRAVITY_DOWN) {
+                        p->vy /= 2;
+                        p->gravity  = GD_GRAVITY_DOWN;
+                        p->on_floor = false;
+                    }
                     Physics_ObjMarkUsed(i);
                 }
                 break;
 
             case OBJ_YELLOW_GRAV_PORTAL:
                 if (!Physics_ObjIsUsed(i)) {
-                    p->gravity = GD_GRAVITY_UP;
+                    if (p->gravity != GD_GRAVITY_UP) {
+                        p->vy /= 2;
+                        p->gravity  = GD_GRAVITY_UP;
+                        p->on_floor = false;
+                    }
                     Physics_ObjMarkUsed(i);
                 }
                 break;
@@ -471,6 +481,7 @@ static void Physics_CheckObjectsSubstep(const gd_level_meta_t *meta)
                     q16_t pad_vy = (p->gamemode == GD_MODE_SHIP) ? GD_SHIP_PAD_VY : GD_CUBE_PAD_VY;
                     p->vy       = -pad_vy * sign;
                     p->on_floor = false;
+                    p->falling  = false;
                     Physics_ObjMarkUsed(i);
                 }
                 break;
@@ -480,6 +491,7 @@ static void Physics_CheckObjectsSubstep(const gd_level_meta_t *meta)
                     q16_t orb_vy = (p->gamemode == GD_MODE_SHIP) ? GD_SHIP_ORB_VY : GD_CUBE_ORB_VY;
                     p->vy       = -orb_vy * sign;
                     p->on_floor = false;
+                    p->falling  = false;
                     p->orb_buf  = GD_ORB_CONSUMED;
                     Physics_ObjMarkUsed(i);
                 }
@@ -643,18 +655,17 @@ void Physics_StepFrame(const gd_input_t *in)
         p->orb_buf = GD_ORB_NONE;
     }
 
-    int32_t sign = (p->gravity == GD_GRAVITY_DOWN) ? 1 : -1;
-
     /* 4-substep motion + gravity + collision loop (matches GBA substep order). */
     q16_t step_vx = p->vx / GD_SUBSTEPS;
     for (int32_t sub = 0; sub < GD_SUBSTEPS; sub++) {
-        q16_t old_vy = p->vy;
+        int32_t sign = (p->gravity == GD_GRAVITY_DOWN) ? 1 : -1;
         q16_t grav;
 
         /* Trigger Cube jump inside substep so landing + hold launches immediately. */
         if ((p->gamemode == GD_MODE_CUBE) && p->on_floor && hold) {
             p->vy       = -GD_CUBE_JUMP_VY * sign;
             p->on_floor = false;
+            p->falling  = false;
             if (p->orb_buf == GD_ORB_READY) {
                 p->orb_buf = GD_ORB_CONSUMED;
             }
@@ -670,6 +681,7 @@ void Physics_StepFrame(const gd_input_t *in)
             if (p->vy > GD_CUBE_MAX_VY) { p->vy = GD_CUBE_MAX_VY; }
             if (p->vy < -GD_CUBE_MAX_VY) { p->vy = -GD_CUBE_MAX_VY; }
         } else {
+            p->falling = ((p->vy * sign) > 0);
             if (hold) {
                 grav = p->falling ? GD_SHIP_G_HOLD_FALL : GD_SHIP_G_BASE;
                 p->vy -= (grav * sign) / GD_SUBSTEPS;
@@ -688,7 +700,7 @@ void Physics_StepFrame(const gd_input_t *in)
             }
         }
 
-        p->falling = ((p->vy * sign) > 0) || ((old_vy * sign) > 0 && (p->vy * sign) >= 0);
+        p->falling = ((p->vy * sign) > 0);
 
         /* Ground floor & top ceiling boundaries */
         int32_t max_y = (GD_GROUND_Y_PX - GD_TILE_PX) << Q16_SHIFT;
@@ -731,10 +743,11 @@ void Physics_StepFrame(const gd_input_t *in)
 
     /* Update cube / ship visual angle */
     if (p->gamemode == GD_MODE_CUBE) {
+        int32_t rot_sign = (p->gravity == GD_GRAVITY_DOWN) ? 1 : -1;
         if (p->on_floor) {
             p->rot_deg16 = Physics_Snap90Deg(p->rot_deg16);
         } else {
-            int32_t r = (int32_t)p->rot_deg16 + (int32_t)GD_CUBE_ROT_STEP * sign;
+            int32_t r = (int32_t)p->rot_deg16 + (int32_t)GD_CUBE_ROT_STEP * rot_sign;
             p->rot_deg16 = (uint16_t)r;
         }
     } else {
@@ -1033,10 +1046,12 @@ static void Physics_RenderObjects(const gd_level_meta_t *meta, int32_t cam_x_px,
                 Display_DrawRect((int16_t)(sx + 1), (int16_t)(sy + 1), 14, 14, 0xFFFFU);
                 Display_FillRect((int16_t)(sx + 5), (int16_t)(sy + 5), 6,  6,  0xFD20U);
                 break;
-            case OBJ_YELLOW_PAD:
-                Display_FillRect((int16_t)(sx + 1), (int16_t)(sy + 11), 14, 5, 0xFFE0U);
-                Display_FillRect((int16_t)(sx + 3), (int16_t)(sy + 12), 10, 2, 0xFFFFU);
+            case OBJ_YELLOW_PAD: {
+                int16_t py_pad = (int16_t)(vf ? sy : (sy + 11));
+                Display_FillRect((int16_t)(sx + 1), py_pad, 14, 5, 0xFFE0U);
+                Display_FillRect((int16_t)(sx + 3), (int16_t)(py_pad + (vf ? 2 : 1)), 10, 2, 0xFFFFU);
                 break;
+            }
             case OBJ_COIN:
                 if (!Physics_ObjIsUsed(i)) {
                     int16_t bob = (int16_t)(((g_frame_tick >> 4) & 1U) ? -1 : 1);

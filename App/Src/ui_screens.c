@@ -136,7 +136,7 @@ static void UI_RunLevelSelect(const gd_input_t *in)
     const gd_level_meta_t *meta = Level_GetMeta(g_selected_lvl);
     gd_save_data_t         save;
     char                   buf[48];
-    bool                   playable = (g_selected_lvl == 0U);
+    bool                   playable = (g_selected_lvl == 0U) || (g_selected_lvl == 2U);
 
     Save_Get(&save);
     UI_DrawBackdrop(meta->init_bg_rgb565, meta->init_gnd_rgb565);
@@ -180,7 +180,7 @@ static void UI_RunLevelSelect(const gd_input_t *in)
                       0x04A0U, 0xFFFFU, "  START LEVEL", 1U);
     } else {
         UI_DrawButton(BTN_LS_PLAY_X, BTN_LS_PLAY_Y, BTN_LS_PLAY_W, BTN_LS_PLAY_H,
-                      0x4208U, 0xAD55U, "COMING IN M2", 1U);
+                      0x4208U, 0xAD55U, "   COMING NEXT", 1U);
     }
 
     UI_DrawButton(BTN_LS_BACK_X, BTN_LS_BACK_Y, BTN_LS_BACK_W, BTN_LS_BACK_H,
