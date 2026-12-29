@@ -758,16 +758,23 @@ void Physics_StepFrame(const gd_input_t *in)
     q16_t target_cx = p->x - Q16_FROM_INT(GD_PLAYER_SCREEN_X);
     g_world.cam_x   = (target_cx < 0) ? 0 : target_cx;
 
-    int32_t py_px   = Q16_TO_INT(p->y);
-    int32_t cy_px   = Q16_TO_INT(g_world.cam_y);
+    int32_t py_px     = Q16_TO_INT(p->y);
+    int32_t cy_px     = Q16_TO_INT(g_world.cam_y);
     int32_t target_cy = cy_px;
 
     if (p->gamemode == GD_MODE_SHIP) {
-        target_cy = GD_CAM_Y_MAX_PX;
+        /* Anchor normal lower Ship corridor at ground level (cam_y=236),
+         * and track smoothly upward when climbing into elevated/secret
+         * corridors (e.g. Stereo Madness 90-99% Coin 3 at y=208..256). */
+        if (py_px < 268) {
+            target_cy = py_px - 108;
+        } else {
+            target_cy = GD_CAM_Y_MAX_PX;
+        }
     } else {
         int32_t rel_y = py_px - cy_px;
-        if (rel_y < 60) {
-            target_cy = py_px - 60;
+        if (rel_y < 56) {
+            target_cy = py_px - 56;
         } else if (rel_y > 164) {
             target_cy = py_px - 164;
         } else if (py_px >= 340) {
@@ -776,7 +783,24 @@ void Physics_StepFrame(const gd_input_t *in)
     }
     if (target_cy < 0) { target_cy = 0; }
     if (target_cy > GD_CAM_Y_MAX_PX) { target_cy = GD_CAM_Y_MAX_PX; }
-    g_world.cam_y += ((Q16_FROM_INT(target_cy) - g_world.cam_y) >> 3);
+
+    int32_t diff_cy = Q16_FROM_INT(target_cy) - g_world.cam_y;
+    int32_t rel_now = py_px - cy_px;
+    int32_t shift   = ((diff_cy < -Q16_FROM_INT(32)) || (diff_cy > Q16_FROM_INT(32)) ||
+                       (rel_now < 40) || (rel_now > ((int32_t)GD_SCREEN_H - 40))) ? 2 : 3;
+    g_world.cam_y += (diff_cy >> shift);
+
+    /* Hard safety clamp so the player sprite stays visible inside screen bounds. */
+    int32_t min_cam_y = py_px - ((int32_t)GD_SCREEN_H - 40);
+    int32_t max_cam_y = py_px - 24;
+    if (min_cam_y < 0) { min_cam_y = 0; }
+    if (min_cam_y > GD_CAM_Y_MAX_PX) { min_cam_y = GD_CAM_Y_MAX_PX; }
+    if (max_cam_y < 0) { max_cam_y = 0; }
+    if (max_cam_y > GD_CAM_Y_MAX_PX) { max_cam_y = GD_CAM_Y_MAX_PX; }
+    if (g_world.cam_y < Q16_FROM_INT(min_cam_y)) { g_world.cam_y = Q16_FROM_INT(min_cam_y); }
+    if (g_world.cam_y > Q16_FROM_INT(max_cam_y)) { g_world.cam_y = Q16_FROM_INT(max_cam_y); }
+    if (g_world.cam_y < 0) { g_world.cam_y = 0; }
+    if (g_world.cam_y > Q16_FROM_INT(GD_CAM_Y_MAX_PX)) { g_world.cam_y = Q16_FROM_INT(GD_CAM_Y_MAX_PX); }
 }
 
 const gd_world_state_t *Physics_GetState(void)
@@ -882,7 +906,8 @@ static void Physics_BuildPalette(void)
     g_dyn_pal[15] = 0x0000U;
 }
 
-static void Physics_BlitMetatile(uint16_t mt_id, int16_t sx, int16_t sy, bool hflip, bool vflip)
+static void Physics_BlitMetatile(uint16_t mt_id, int16_t sx, int16_t sy,
+                                 bool hflip, bool vflip, int32_t playfield_bottom)
 {
     if (mt_id >= 256U) {
         return;
@@ -897,7 +922,7 @@ static void Physics_BlitMetatile(uint16_t mt_id, int16_t sx, int16_t sy, bool hf
     int32_t x0 = (sx < 0) ? -sx : 0;
     int32_t y0 = (sy < 0) ? -sy : 0;
     int32_t x1 = ((sx + 16) > (int32_t)GD_SCREEN_W) ? ((int32_t)GD_SCREEN_W - sx) : 16;
-    int32_t y1 = ((sy + 16) > (int32_t)GD_CAM_SCREEN_GROUND) ? ((int32_t)GD_CAM_SCREEN_GROUND - sy) : 16;
+    int32_t y1 = ((sy + 16) > playfield_bottom) ? (playfield_bottom - sy) : 16;
 
     if ((x0 >= x1) || (y0 >= y1)) {
         return;
@@ -919,42 +944,49 @@ static void Physics_BlitMetatile(uint16_t mt_id, int16_t sx, int16_t sy, bool hf
     }
 }
 
-static void Physics_DrawParallaxBg(int32_t cam_x_px, uint16_t bg_color)
+static void Physics_DrawParallaxBg(int32_t cam_x_px, int32_t cam_y_px, uint16_t bg_color)
 {
     uint16_t grid_col = Physics_ScaleRgb565(bg_color, 10U, 13U);
     uint16_t box_col  = Physics_ScaleRgb565(bg_color, 11U, 13U);
-    int32_t  offset   = -((cam_x_px >> 2) & 63);
+    int32_t  off_x    = -((cam_x_px >> 2) & 63);
+    int32_t  off_y    = -((cam_y_px >> 2) & 79);
 
     Display_Clear(bg_color);
 
-    for (int32_t x = offset; x < (int32_t)GD_SCREEN_W; x += 64) {
-        Display_FillRect((int16_t)(x + 6), 24, 52, 52, box_col);
-        Display_DrawRect((int16_t)(x + 6), 24, 52, 52, grid_col);
-        Display_FillRect((int16_t)(x + 6), 104, 52, 52, box_col);
-        Display_DrawRect((int16_t)(x + 6), 104, 52, 52, grid_col);
+    for (int32_t y = off_y; y < (int32_t)GD_SCREEN_H; y += 80) {
+        for (int32_t x = off_x; x < (int32_t)GD_SCREEN_W; x += 64) {
+            Display_FillRect((int16_t)(x + 6), (int16_t)(y + 6), 52, 52, box_col);
+            Display_DrawRect((int16_t)(x + 6), (int16_t)(y + 6), 52, 52, grid_col);
+        }
     }
 }
 
-static void Physics_DrawGround(int32_t cam_x_px, uint16_t gnd_color)
+static void Physics_DrawGround(int32_t cam_x_px, int32_t ground_sy, uint16_t gnd_color)
 {
+    if (ground_sy >= (int32_t)GD_SCREEN_H) {
+        return;
+    }
+
     uint16_t gnd_dark = Physics_ScaleRgb565(gnd_color, 9U, 13U);
     uint16_t gnd_lite = Physics_ScaleRgb565(gnd_color, 15U, 13U);
     int32_t  scroll   = -(cam_x_px & 31);
+    int32_t  top_y    = (ground_sy < 0) ? 0 : ground_sy;
 
-    Display_FillRect(0, GD_CAM_SCREEN_GROUND, GD_SCREEN_W,
-                     GD_SCREEN_H - GD_CAM_SCREEN_GROUND, gnd_color);
+    Display_FillRect(0, (int16_t)top_y, GD_SCREEN_W,
+                     (int16_t)((int32_t)GD_SCREEN_H - top_y), gnd_color);
 
     for (int32_t x = scroll; x < (int32_t)GD_SCREEN_W; x += 32) {
-        Display_FillRect((int16_t)(x + 2),  GD_CAM_SCREEN_GROUND + 6,  28, 16, gnd_dark);
-        Display_DrawRect((int16_t)(x + 2),  GD_CAM_SCREEN_GROUND + 6,  28, 16, gnd_lite);
-        Display_FillRect((int16_t)(x + 14), GD_CAM_SCREEN_GROUND + 24, 16, 14, gnd_dark);
+        Display_FillRect((int16_t)(x + 2),  (int16_t)(ground_sy + 6),  28, 16, gnd_dark);
+        Display_DrawRect((int16_t)(x + 2),  (int16_t)(ground_sy + 6),  28, 16, gnd_lite);
+        Display_FillRect((int16_t)(x + 14), (int16_t)(ground_sy + 24), 16, 14, gnd_dark);
     }
 
     /* Crisp GD ground horizon line */
-    Display_FillRect(0, GD_CAM_SCREEN_GROUND, GD_SCREEN_W, 2, 0xFFFFU);
+    Display_FillRect(0, (int16_t)ground_sy, GD_SCREEN_W, 2, 0xFFFFU);
 }
 
-static void Physics_RenderObjects(const gd_level_meta_t *meta, int32_t cam_x_px, int32_t cam_y_px)
+static void Physics_RenderObjects(const gd_level_meta_t *meta, int32_t cam_x_px,
+                                  int32_t cam_y_px, int32_t playfield_bottom)
 {
     for (uint16_t i = 0U; i < meta->object_count; i++) {
         const gd_obj_inst_t *o = &meta->objects[i];
@@ -970,19 +1002,19 @@ static void Physics_RenderObjects(const gd_level_meta_t *meta, int32_t cam_x_px,
         switch (type) {
             case OBJ_BLOCK_SPR:
             case OBJ_SLAB_SPR:
-                Physics_BlitMetatile(o->param_a, (int16_t)sx, (int16_t)sy, hf, vf);
+                Physics_BlitMetatile(o->param_a, (int16_t)sx, (int16_t)sy, hf, vf, playfield_bottom);
                 break;
             case OBJ_SPIKE_V:
-                Physics_BlitMetatile(vf ? 23U : 1U, (int16_t)sx, (int16_t)sy, hf, false);
+                Physics_BlitMetatile(vf ? 23U : 1U, (int16_t)sx, (int16_t)sy, hf, false, playfield_bottom);
                 break;
             case OBJ_SPIKE_H:
-                Physics_BlitMetatile(hf ? 25U : 24U, (int16_t)sx, (int16_t)sy, false, vf);
+                Physics_BlitMetatile(hf ? 25U : 24U, (int16_t)sx, (int16_t)sy, false, vf, playfield_bottom);
                 break;
             case OBJ_HALF_SPIKE_V:
-                Physics_BlitMetatile(vf ? 27U : 26U, (int16_t)sx, (int16_t)sy, hf, false);
+                Physics_BlitMetatile(vf ? 27U : 26U, (int16_t)sx, (int16_t)sy, hf, false, playfield_bottom);
                 break;
             case OBJ_GROUND_SPIKE_V:
-                Physics_BlitMetatile(vf ? 31U : 30U, (int16_t)sx, (int16_t)sy, hf, false);
+                Physics_BlitMetatile(vf ? 31U : 30U, (int16_t)sx, (int16_t)sy, hf, false, playfield_bottom);
                 break;
             case OBJ_SHIP_PORTAL:
             case OBJ_CUBE_PORTAL:
@@ -1026,17 +1058,19 @@ static void Physics_RenderObjects(const gd_level_meta_t *meta, int32_t cam_x_px,
 void Physics_RenderWorld(void)
 {
     const gd_level_meta_t *meta = Level_GetMeta(g_world.level_id);
-    int32_t cam_x_px = Q16_TO_INT(g_world.cam_x);
-    int32_t cam_y_px = Q16_TO_INT(g_world.cam_y);
+    int32_t cam_x_px         = Q16_TO_INT(g_world.cam_x);
+    int32_t cam_y_px         = Q16_TO_INT(g_world.cam_y);
+    int32_t ground_sy        = GD_GROUND_Y_PX - cam_y_px;
+    int32_t playfield_bottom = (ground_sy < (int32_t)GD_SCREEN_H) ? ground_sy : (int32_t)GD_SCREEN_H;
 
     Physics_BuildPalette();
-    Physics_DrawParallaxBg(cam_x_px, g_world.colors[COL_CH_BG].current);
+    Physics_DrawParallaxBg(cam_x_px, cam_y_px, g_world.colors[COL_CH_BG].current);
 
     /* Visible tile window */
     int32_t tx0 = cam_x_px / GD_TILE_PX;
     int32_t tx1 = (cam_x_px + (int32_t)GD_SCREEN_W) / GD_TILE_PX;
     int32_t ty0 = cam_y_px / GD_TILE_PX;
-    int32_t ty1 = (cam_y_px + GD_CAM_SCREEN_GROUND) / GD_TILE_PX;
+    int32_t ty1 = (cam_y_px + playfield_bottom) / GD_TILE_PX;
 
     if (tx0 < 0) { tx0 = 0; }
     if (ty0 < 0) { ty0 = 0; }
@@ -1051,7 +1085,7 @@ void Physics_RenderWorld(void)
                 uint16_t mt = Level_GetTile(layer, tx, ty);
                 if (mt != 0U) {
                     int16_t sx = (int16_t)(tx * GD_TILE_PX - cam_x_px);
-                    Physics_BlitMetatile(mt, sx, sy, false, false);
+                    Physics_BlitMetatile(mt, sx, sy, false, false, playfield_bottom);
                 }
             }
         }
@@ -1061,7 +1095,7 @@ void Physics_RenderWorld(void)
     }
 
     /* Draw active sprites/objects */
-    Physics_RenderObjects(meta, cam_x_px, cam_y_px);
+    Physics_RenderObjects(meta, cam_x_px, cam_y_px, playfield_bottom);
 
     /* Draw player Cube or Ship */
     if (!g_world.player.dead) {
@@ -1079,12 +1113,12 @@ void Physics_RenderWorld(void)
         if (g_particles[i].life > 0U) {
             int16_t fx = (int16_t)(Q16_TO_INT(g_particles[i].x) - cam_x_px);
             int16_t fy = (int16_t)(Q16_TO_INT(g_particles[i].y) - cam_y_px);
-            if (fy < GD_CAM_SCREEN_GROUND) {
+            if (fy < playfield_bottom) {
                 Display_FillRect(fx, fy, 4, 4, g_particles[i].color);
             }
         }
     }
 
     /* Draw foreground ground band last so nothing clips into the ground */
-    Physics_DrawGround(cam_x_px, g_world.colors[COL_CH_GROUND].current);
+    Physics_DrawGround(cam_x_px, ground_sy, g_world.colors[COL_CH_GROUND].current);
 }
