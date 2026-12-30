@@ -19,7 +19,7 @@ extern "C" {
 #define GD_TILE_PX             16
 #define GD_LEVEL_HEIGHT_TILES  27
 #define GD_MAX_LEVEL_TILES_W   1024
-#define GD_LEVEL_COUNT         3U
+#define GD_LEVEL_COUNT         1U
 #define GD_COINS_PER_LEVEL     3U
 #define GD_MAX_CHECKPOINTS     64U
 
@@ -109,8 +109,6 @@ typedef enum {
     TRACK_MENU = 0,
     TRACK_PRACTICE,
     TRACK_STEREOMADNESS,
-    TRACK_DRYOUT,
-    TRACK_JUMPER,
     TRACK_COUNT
 } gd_track_id_t;
 

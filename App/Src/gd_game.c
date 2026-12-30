@@ -1,12 +1,108 @@
-#include "physics_engine.h"
+#include "gd_game.h"
 
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
-#include "audio_engine.h"
-#include "display_drv.h"
 #include "gd_assets_gfx.h"
+#include "gd_assets_levels.h"
+#include "gd_platform.h"
 #include "main.h"
+
+
+/* ==========================================================================
+ * Section 1: Level Data & SDRAM RLE Unpacker
+ * ========================================================================== */
+
+/* External SDRAM grid: [2 layers][27 rows][1024 cols] = 110,592 bytes at 0xD0050000. */
+#define GD_LEVEL_STRIDE_TILES  GD_MAX_LEVEL_TILES_W
+#define GD_LEVEL_LAYER_TILES   ((uint32_t)GD_LEVEL_HEIGHT_TILES * (uint32_t)GD_LEVEL_STRIDE_TILES)
+
+static volatile uint16_t *Level_GetSdramGrid(void)
+{
+    return (volatile uint16_t *)GD_SDRAM_LEVEL_ADDR;
+}
+
+static void Level_DecodeRleLayer(uint8_t layer, const uint8_t *rle, uint32_t rle_size,
+                                 uint16_t width_tiles, uint8_t height_tiles)
+{
+    volatile uint16_t *dst_base = Level_GetSdramGrid() + ((uint32_t)layer * GD_LEVEL_LAYER_TILES);
+    uint32_t total_expected = (uint32_t)width_tiles * (uint32_t)height_tiles;
+    uint32_t decoded        = 0U;
+    uint32_t pos            = 0U;
+
+    while (((pos + 4U) <= rle_size) && (decoded < total_expected)) {
+        uint16_t mt_id = (uint16_t)rle[pos] | ((uint16_t)rle[pos + 1U] << 8);
+        uint16_t run   = (uint16_t)rle[pos + 2U] | ((uint16_t)rle[pos + 3U] << 8);
+        pos += 4U;
+
+        while ((run > 0U) && (decoded < total_expected)) {
+            uint32_t row = decoded / (uint32_t)width_tiles;
+            uint32_t col = decoded % (uint32_t)width_tiles;
+            dst_base[row * GD_LEVEL_STRIDE_TILES + col] = mt_id;
+            decoded++;
+            run--;
+        }
+    }
+}
+
+uint8_t Level_GetCount(void)
+{
+    return (uint8_t)GD_LEVEL_COUNT;
+}
+
+const gd_level_meta_t *Level_GetMeta(uint8_t level_id)
+{
+    if (level_id >= GD_LEVEL_COUNT) {
+        return &g_levels[0];
+    }
+    return &g_levels[level_id];
+}
+
+void Level_Load(uint8_t level_id)
+{
+    const gd_level_meta_t *meta = Level_GetMeta(level_id);
+    volatile uint32_t     *sdram32 = (volatile uint32_t *)GD_SDRAM_LEVEL_ADDR;
+    uint32_t               words = (2U * GD_LEVEL_LAYER_TILES * sizeof(uint16_t)) / 4U;
+
+    for (uint32_t i = 0U; i < words; i++) {
+        sdram32[i] = 0U;
+    }
+
+    Level_DecodeRleLayer(0U, meta->l1_rle, meta->l1_rle_size,
+                         meta->width_tiles, meta->height_tiles);
+    Level_DecodeRleLayer(1U, meta->l2_rle, meta->l2_rle_size,
+                         meta->width_tiles, meta->height_tiles);
+}
+
+uint16_t Level_GetTile(uint8_t layer, int32_t tx, int32_t ty)
+{
+    volatile uint16_t *grid = Level_GetSdramGrid();
+
+    if ((layer >= 2U) || (tx < 0) || (tx >= (int32_t)GD_LEVEL_STRIDE_TILES) ||
+        (ty < 0) || (ty >= (int32_t)GD_LEVEL_HEIGHT_TILES)) {
+        return 0U;
+    }
+    return grid[((uint32_t)layer * GD_LEVEL_LAYER_TILES) +
+                ((uint32_t)ty * GD_LEVEL_STRIDE_TILES) + (uint32_t)tx];
+}
+
+gd_col_type_t Level_GetTileCollision(uint16_t metatile_id)
+{
+    if (metatile_id >= 256U) {
+        return COL_NONE;
+    }
+    uint8_t idx = g_mt_id_to_gfx_idx[metatile_id];
+    if (idx == 0xFFU) {
+        return COL_NONE;
+    }
+    return (gd_col_type_t)g_metatile_gfx[idx].col_type;
+}
+
+
+/* ==========================================================================
+ * Section 2: Physics Engine & World Renderer
+ * ========================================================================== */
 
 /* ==========================================================================
  * Authentic Physics Constants (Q16.16 px/frame @ 60 Hz, 1.0x Normal Speed)
@@ -1136,4 +1232,364 @@ void Physics_RenderWorld(void)
 
     /* Draw foreground ground band last so nothing clips into the ground */
     Physics_DrawGround(cam_x_px, ground_sy, g_world.colors[COL_CH_GROUND].current);
+}
+
+
+/* ==========================================================================
+ * Section 3: UI Screens & Frame Orchestrator
+ * ========================================================================== */
+
+/* UI Button Rectangles in 320x240 landscape coordinates */
+#define BTN_TITLE_PLAY_X   80
+#define BTN_TITLE_PLAY_Y   112
+#define BTN_TITLE_PLAY_W   160
+#define BTN_TITLE_PLAY_H   44
+
+#define BTN_TITLE_FLIP_X   90
+#define BTN_TITLE_FLIP_Y   170
+#define BTN_TITLE_FLIP_W   140
+#define BTN_TITLE_FLIP_H   32
+
+#define BTN_LS_PLAY_X      64
+#define BTN_LS_PLAY_Y      156
+#define BTN_LS_PLAY_W      192
+#define BTN_LS_PLAY_H      36
+
+#define BTN_LS_BACK_X      10
+#define BTN_LS_BACK_Y      202
+#define BTN_LS_BACK_W      96
+#define BTN_LS_BACK_H      28
+
+#define BTN_PAUSE_X        284
+#define BTN_PAUSE_Y        4
+#define BTN_PAUSE_W        32
+#define BTN_PAUSE_H        24
+
+#define BTN_M_RESUME_X     80
+#define BTN_M_RESUME_Y     86
+#define BTN_M_RESUME_W     160
+#define BTN_M_RESUME_H     34
+
+#define BTN_M_RESTART_X    80
+#define BTN_M_RESTART_Y    130
+#define BTN_M_RESTART_W    160
+#define BTN_M_RESTART_H    34
+
+#define BTN_M_EXIT_X       80
+#define BTN_M_EXIT_Y       174
+#define BTN_M_EXIT_W       160
+#define BTN_M_EXIT_H       34
+
+static gd_screen_t g_screen    = SCREEN_TITLE;
+static uint32_t    g_ui_tick   = 0U;
+static bool        g_last_dead = false;
+
+static void UI_DrawButton(int16_t x, int16_t y, int16_t w, int16_t h,
+                          uint16_t fill, uint16_t border, const char *label, uint8_t scale)
+{
+    int16_t tx = (int16_t)(x + 10);
+    int16_t ty = (int16_t)(y + (h - (int16_t)(8 * scale)) / 2);
+
+    Display_FillRect(x, y, w, h, fill);
+    Display_DrawRect(x, y, w, h, border);
+    Display_DrawText(tx, ty, label, 0xFFFFU, scale);
+}
+
+static void UI_DrawBackdrop(uint16_t bg_col, uint16_t gnd_col)
+{
+    int32_t scroll = -(int32_t)(g_ui_tick & 31U);
+
+    Display_Clear(bg_col);
+    Display_FillRect(0, 196, GD_SCREEN_W, 44, gnd_col);
+    for (int32_t x = scroll; x < (int32_t)GD_SCREEN_W; x += 32) {
+        Display_DrawRect((int16_t)(x + 2), 202, 28, 32, 0x0000U);
+    }
+    Display_FillRect(0, 196, GD_SCREEN_W, 2, 0xFFFFU);
+}
+
+static void UI_StartLevel(uint8_t level_id)
+{
+    Audio_PlaySfx(SFX_LEVEL_ENTER);
+    Physics_InitRun(level_id, false, true);
+    g_last_dead = false;
+    g_screen    = SCREEN_PLAYING;
+}
+
+static void UI_RunTitle(const gd_input_t *in)
+{
+    uint16_t rot = (uint16_t)((g_ui_tick * 512U) & 0xFFFFU);
+
+    UI_DrawBackdrop(0x10A9U, 0x0012U);
+    Display_DrawText(36, 22, "GEOMETRY DASH", 0x07E0U, 2U);
+    Display_DrawText(64, 46, "STM32F429I-DISC1 EDITION", 0x07FFU, 1U);
+
+    Display_BlitSpriteRotated(160, 82, 16U, 16U, g_spr_cube_16x16, rot, false);
+
+    UI_DrawButton(BTN_TITLE_PLAY_X, BTN_TITLE_PLAY_Y, BTN_TITLE_PLAY_W, BTN_TITLE_PLAY_H,
+                  0x04A0U, 0xFFFFU, "  PLAY", 2U);
+    UI_DrawButton(BTN_TITLE_FLIP_X, BTN_TITLE_FLIP_Y, BTN_TITLE_FLIP_W, BTN_TITLE_FLIP_H,
+                  0x2114U, 0xFFFFU,
+                  Display_GetOrientation() ? "ORIENT: 90CW" : "ORIENT: 90CCW", 1U);
+
+    Display_DrawText(32, 214, "TAP PLAY OR PRESS BLUE PA0 BUTTON", 0xFFE0U, 1U);
+
+    if (in->jump_pressed ||
+        (in->touch_pressed && Input_HitTest(in, BTN_TITLE_PLAY_X, BTN_TITLE_PLAY_Y,
+                                            BTN_TITLE_PLAY_W, BTN_TITLE_PLAY_H))) {
+        g_screen = SCREEN_LEVEL_SELECT;
+        return;
+    }
+
+    if (in->touch_pressed && Input_HitTest(in, BTN_TITLE_FLIP_X, BTN_TITLE_FLIP_Y,
+                                           BTN_TITLE_FLIP_W, BTN_TITLE_FLIP_H)) {
+        bool flipped = !Display_GetOrientation();
+        Display_SetOrientation(flipped);
+        (void)Save_SetFlip180(flipped);
+    }
+}
+
+static void UI_RunLevelSelect(const gd_input_t *in)
+{
+    const gd_level_meta_t *meta = Level_GetMeta(0U);
+    gd_save_data_t         save;
+    char                   buf[48];
+
+    Save_Get(&save);
+    UI_DrawBackdrop(meta->init_bg_rgb565, meta->init_gnd_rgb565);
+
+    Display_DrawText(92, 12, "SELECT LEVEL", 0xFFFFU, 1U);
+
+    /* Center Level Card */
+    Display_FillRect(54, 34, 212, 114, 0x1084U);
+    Display_DrawRect(54, 34, 212, 114, 0xFFFFU);
+    Display_DrawText(64, 46, meta->name, 0xFFE0U, 1U);
+
+    (void)snprintf(buf, sizeof(buf), "%s  (%u STAR)",
+                   meta->difficulty_label, (unsigned)meta->stars);
+    Display_DrawText(64, 64, buf, 0x07FFU, 1U);
+
+    /* Normal Best Bar */
+    uint8_t best = save.normal_pct[0U];
+    (void)snprintf(buf, sizeof(buf), "NORMAL BEST: %u%%", (unsigned)best);
+    Display_DrawText(64, 86, buf, 0xFFFFU, 1U);
+    Display_FillRect(64, 98, 192, 10, 0x0000U);
+    Display_DrawRect(64, 98, 192, 10, 0xFFFFU);
+    if (best > 0U) {
+        int16_t fill_w = (int16_t)(((uint32_t)best * 190U) / 100U);
+        Display_FillRect(65, 99, fill_w, 8, 0x07E0U);
+    }
+
+    /* Secret Coins row */
+    Display_DrawText(64, 120, "COINS:", 0xFFFFU, 1U);
+    for (uint8_t c = 0U; c < GD_COINS_PER_LEVEL; c++) {
+        bool collected = (save.coins_mask[0U] & (1U << c)) != 0U;
+        Display_FillRect((int16_t)(124 + c * 22), 116, 16, 16,
+                         collected ? 0xFFE0U : 0x3186U);
+        Display_DrawRect((int16_t)(124 + c * 22), 116, 16, 16, 0xFFFFU);
+    }
+
+    UI_DrawButton(BTN_LS_PLAY_X, BTN_LS_PLAY_Y, BTN_LS_PLAY_W, BTN_LS_PLAY_H,
+                  0x04A0U, 0xFFFFU, "  START LEVEL", 1U);
+    UI_DrawButton(BTN_LS_BACK_X, BTN_LS_BACK_Y, BTN_LS_BACK_W, BTN_LS_BACK_H,
+                  0x8000U, 0xFFFFU, "BACK", 1U);
+
+    if (in->touch_pressed) {
+        if (Input_HitTest(in, BTN_LS_BACK_X, BTN_LS_BACK_Y, BTN_LS_BACK_W, BTN_LS_BACK_H)) {
+            g_screen = SCREEN_TITLE;
+        } else if (Input_HitTest(in, BTN_LS_PLAY_X, BTN_LS_PLAY_Y,
+                                 BTN_LS_PLAY_W, BTN_LS_PLAY_H)) {
+            UI_StartLevel(0U);
+        }
+    } else if (in->jump_pressed) {
+        UI_StartLevel(0U);
+    }
+}
+
+static void UI_DrawGameplayHud(const gd_world_state_t *ws, uint8_t pct)
+{
+    char buf[32];
+
+    /* Top Progress Bar */
+    Display_FillRect(84, 8, 120, 10, 0x0000U);
+    Display_DrawRect(84, 8, 120, 10, 0xFFFFU);
+    if (pct > 0U) {
+        int16_t fw = (int16_t)(((uint32_t)pct * 118U) / 100U);
+        Display_FillRect(85, 9, fw, 8, 0x07E0U);
+    }
+    (void)snprintf(buf, sizeof(buf), "%u%%", (unsigned)pct);
+    Display_DrawText(210, 9, buf, 0xFFFFU, 1U);
+
+    /* Attempt Banner near start of run */
+    if (Q16_TO_INT(ws->player.x) < 280) {
+        (void)snprintf(buf, sizeof(buf), "ATTEMPT %u", (unsigned)ws->attempt_count);
+        Display_DrawText(98, 42, buf, 0xFFFFU, 1U);
+    }
+
+    /* Top-right Pause Touch Button */
+    Display_FillRect(BTN_PAUSE_X, BTN_PAUSE_Y, BTN_PAUSE_W, BTN_PAUSE_H, 0x2104U);
+    Display_DrawRect(BTN_PAUSE_X, BTN_PAUSE_Y, BTN_PAUSE_W, BTN_PAUSE_H, 0xFFFFU);
+    Display_FillRect(BTN_PAUSE_X + 10, BTN_PAUSE_Y + 5, 4, 14, 0xFFFFU);
+    Display_FillRect(BTN_PAUSE_X + 18, BTN_PAUSE_Y + 5, 4, 14, 0xFFFFU);
+}
+
+static void UI_RunPlaying(const gd_input_t *in)
+{
+    const gd_world_state_t *ws;
+    uint8_t                 pct;
+
+    if (in->touch_pressed && Input_HitTest(in, BTN_PAUSE_X, BTN_PAUSE_Y,
+                                           BTN_PAUSE_W, BTN_PAUSE_H)) {
+        Audio_SetPaused(true);
+        g_screen = SCREEN_PAUSED;
+        Physics_RenderWorld();
+        UI_DrawGameplayHud(Physics_GetState(), Physics_GetProgressPct());
+        return;
+    }
+
+    Physics_StepFrame(in);
+    ws  = Physics_GetState();
+    pct = Physics_GetProgressPct();
+
+    /* Save best percentage & coins upon death transition or completion */
+    if ((ws->player.dead && !g_last_dead) || ws->player.complete) {
+        (void)Save_UpdateProgress(ws->level_id, pct, ws->practice_mode, ws->run_coins_mask);
+    }
+    g_last_dead = ws->player.dead;
+
+    /* Board LEDs feedback during active play */
+    HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin,
+                      in->jump_held ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(LD4_GPIO_Port, LD4_Pin,
+                      ws->player.dead ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+    Physics_RenderWorld();
+    UI_DrawGameplayHud(ws, pct);
+
+    if (ws->player.complete) {
+        g_screen = SCREEN_COMPLETE;
+    }
+}
+
+static void UI_RunPaused(const gd_input_t *in)
+{
+    const gd_world_state_t *ws = Physics_GetState();
+    char buf[40];
+
+    Physics_RenderWorld();
+    Display_FillRectBlend(0, 0, GD_SCREEN_W, GD_SCREEN_H, 0x0000U, 18U);
+
+    Display_DrawText(112, 24, "PAUSED", 0xFFE0U, 2U);
+    (void)snprintf(buf, sizeof(buf), "ATTEMPT %u   PROGRESS: %u%%",
+                   (unsigned)ws->attempt_count, (unsigned)Physics_GetProgressPct());
+    Display_DrawText(48, 56, buf, 0xFFFFU, 1U);
+
+    UI_DrawButton(BTN_M_RESUME_X,  BTN_M_RESUME_Y,  BTN_M_RESUME_W,  BTN_M_RESUME_H,
+                  0x04A0U, 0xFFFFU, "    RESUME", 1U);
+    UI_DrawButton(BTN_M_RESTART_X, BTN_M_RESTART_Y, BTN_M_RESTART_W, BTN_M_RESTART_H,
+                  0x0214U, 0xFFFFU, "    RESTART", 1U);
+    UI_DrawButton(BTN_M_EXIT_X,    BTN_M_EXIT_Y,    BTN_M_EXIT_W,    BTN_M_EXIT_H,
+                  0x8000U, 0xFFFFU, "     EXIT", 1U);
+
+    if (in->touch_pressed) {
+        if (Input_HitTest(in, BTN_M_RESUME_X, BTN_M_RESUME_Y, BTN_M_RESUME_W, BTN_M_RESUME_H)) {
+            Audio_SetPaused(false);
+            g_screen = SCREEN_PLAYING;
+        } else if (Input_HitTest(in, BTN_M_RESTART_X, BTN_M_RESTART_Y,
+                                 BTN_M_RESTART_W, BTN_M_RESTART_H)) {
+            UI_StartLevel(ws->level_id);
+        } else if (Input_HitTest(in, BTN_M_EXIT_X, BTN_M_EXIT_Y, BTN_M_EXIT_W, BTN_M_EXIT_H)) {
+            Audio_PlaySfx(SFX_LEVEL_EXIT);
+            Audio_PlayTrack(TRACK_MENU, true);
+            g_screen = SCREEN_LEVEL_SELECT;
+        }
+    }
+}
+
+static void UI_RunComplete(const gd_input_t *in)
+{
+    const gd_world_state_t *ws = Physics_GetState();
+    char buf[40];
+    uint8_t coins = 0U;
+
+    for (uint8_t c = 0U; c < GD_COINS_PER_LEVEL; c++) {
+        if ((ws->run_coins_mask & (1U << c)) != 0U) {
+            coins++;
+        }
+    }
+
+    Physics_RenderWorld();
+    Display_FillRectBlend(0, 0, GD_SCREEN_W, GD_SCREEN_H, 0x0000U, 18U);
+
+    Display_DrawText(48, 28, "LEVEL COMPLETE!", 0x07E0U, 2U);
+    (void)snprintf(buf, sizeof(buf), "ATTEMPTS: %u   COINS: %u/3",
+                   (unsigned)ws->attempt_count, (unsigned)coins);
+    Display_DrawText(56, 68, buf, 0xFFE0U, 1U);
+
+    UI_DrawButton(BTN_M_RESTART_X, BTN_M_RESTART_Y - 12, BTN_M_RESTART_W, BTN_M_RESTART_H,
+                  0x04A0U, 0xFFFFU, "    REPLAY", 1U);
+    UI_DrawButton(BTN_M_EXIT_X, BTN_M_EXIT_Y - 4, BTN_M_EXIT_W, BTN_M_EXIT_H,
+                  0x0214U, 0xFFFFU, "  LEVEL MENU", 1U);
+
+    if (in->touch_pressed) {
+        if (Input_HitTest(in, BTN_M_RESTART_X, BTN_M_RESTART_Y - 12,
+                          BTN_M_RESTART_W, BTN_M_RESTART_H)) {
+            UI_StartLevel(ws->level_id);
+        } else if (Input_HitTest(in, BTN_M_EXIT_X, BTN_M_EXIT_Y - 4,
+                                 BTN_M_EXIT_W, BTN_M_EXIT_H)) {
+            Audio_PlaySfx(SFX_LEVEL_EXIT);
+            Audio_PlayTrack(TRACK_MENU, true);
+            g_screen = SCREEN_LEVEL_SELECT;
+        }
+    } else if (in->jump_pressed) {
+        Audio_PlayTrack(TRACK_MENU, true);
+        g_screen = SCREEN_LEVEL_SELECT;
+    }
+}
+
+void UI_Init(void)
+{
+    gd_save_data_t save;
+
+    Save_Get(&save);
+    Display_SetOrientation(save.flip180);
+    g_ui_tick      = 0U;
+    g_last_dead    = false;
+    g_screen       = SCREEN_TITLE;
+    Audio_PlayTrack(TRACK_MENU, true);
+}
+
+void UI_RunFrame(void)
+{
+    gd_input_t in = {0};
+
+    g_ui_tick++;
+    Input_Poll(&in, false);
+
+    switch (g_screen) {
+        case SCREEN_TITLE:
+            UI_RunTitle(&in);
+            break;
+        case SCREEN_LEVEL_SELECT:
+            UI_RunLevelSelect(&in);
+            break;
+        case SCREEN_PLAYING:
+            UI_RunPlaying(&in);
+            break;
+        case SCREEN_PAUSED:
+            UI_RunPaused(&in);
+            break;
+        case SCREEN_COMPLETE:
+            UI_RunComplete(&in);
+            break;
+        default:
+            g_screen = SCREEN_TITLE;
+            break;
+    }
+
+    Display_Present();
+}
+
+gd_screen_t UI_GetScreen(void)
+{
+    return g_screen;
 }

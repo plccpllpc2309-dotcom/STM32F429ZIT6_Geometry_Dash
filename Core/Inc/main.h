@@ -53,7 +53,10 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
-
+extern I2C_HandleTypeDef hi2c3;
+extern LTDC_HandleTypeDef hltdc;
+extern SPI_HandleTypeDef hspi5;
+void MX_I2C3_Init(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/

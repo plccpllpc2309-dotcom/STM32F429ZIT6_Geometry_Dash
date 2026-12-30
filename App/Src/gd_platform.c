@@ -1,10 +1,232 @@
-#include "display_drv.h"
+#include "gd_platform.h"
 
 #include <stddef.h>
 #include <string.h>
 
-#include "platform_hal.h"
-#include "stm32f4xx.h"
+#include "main.h"
+#include "ili9341.h"
+#include "stmpe811.h"
+
+
+/* ==========================================================================
+ * Section 1: Platform HAL (LTDC, ILI9341, STMPE811 I2C3, DWT, PA0)
+ * ========================================================================== */
+
+/* Active LTDC line interrupt coordinate:
+ * VSYNC(2) + VBP(2) + Active(320) = 324 -> line 323 triggers at bottom of active frame. */
+#define GD_LTDC_VSYNC_LINE  323U
+#define GD_BUS_TIMEOUT_MS   50U
+
+static volatile bool     g_vsync_pending = false;
+static volatile uint32_t g_vsync_count   = 0U;
+static bool              g_lcd_io_ready  = false;
+
+/**
+ * @brief Ensure the MEMS gyroscope chip-select stays deselected before any LCD SPI5 transfer.
+ */
+static void Platform_EnsureSpi5ExclusiveForLcd(void)
+{
+    HAL_GPIO_WritePin(NCS_MEMS_SPI_GPIO_Port, NCS_MEMS_SPI_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(RDX_GPIO_Port, RDX_Pin, GPIO_PIN_SET);
+}
+
+/* ==========================================================================
+ * ST BSP ILI9341 SPI5 Link Callbacks
+ * ========================================================================== */
+
+void LCD_IO_Init(void)
+{
+    if (!g_lcd_io_ready) {
+        g_lcd_io_ready = true;
+        Platform_EnsureSpi5ExclusiveForLcd();
+        HAL_GPIO_WritePin(CSX_GPIO_Port, CSX_Pin, GPIO_PIN_SET);
+        HAL_GPIO_WritePin(WRX_DCX_GPIO_Port, WRX_DCX_Pin, GPIO_PIN_SET);
+    }
+}
+
+void LCD_IO_WriteReg(uint8_t Reg)
+{
+    Platform_EnsureSpi5ExclusiveForLcd();
+    HAL_GPIO_WritePin(WRX_DCX_GPIO_Port, WRX_DCX_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(CSX_GPIO_Port, CSX_Pin, GPIO_PIN_RESET);
+    (void)HAL_SPI_Transmit(&hspi5, &Reg, 1U, GD_BUS_TIMEOUT_MS);
+    HAL_GPIO_WritePin(CSX_GPIO_Port, CSX_Pin, GPIO_PIN_SET);
+}
+
+void LCD_IO_WriteData(uint16_t RegValue)
+{
+    uint8_t byte_val = (uint8_t)(RegValue & 0xFFU);
+
+    Platform_EnsureSpi5ExclusiveForLcd();
+    HAL_GPIO_WritePin(WRX_DCX_GPIO_Port, WRX_DCX_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(CSX_GPIO_Port, CSX_Pin, GPIO_PIN_RESET);
+    (void)HAL_SPI_Transmit(&hspi5, &byte_val, 1U, GD_BUS_TIMEOUT_MS);
+    HAL_GPIO_WritePin(CSX_GPIO_Port, CSX_Pin, GPIO_PIN_SET);
+}
+
+uint32_t LCD_IO_ReadData(uint16_t RegValue, uint8_t ReadSize)
+{
+    uint8_t  reg = (uint8_t)(RegValue & 0xFFU);
+    uint8_t  rx[4] = {0U, 0U, 0U, 0U};
+    uint32_t result = 0U;
+    uint8_t  count = (ReadSize > 4U) ? 4U : ReadSize;
+
+    Platform_EnsureSpi5ExclusiveForLcd();
+    HAL_GPIO_WritePin(CSX_GPIO_Port, CSX_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(WRX_DCX_GPIO_Port, WRX_DCX_Pin, GPIO_PIN_RESET);
+    (void)HAL_SPI_Transmit(&hspi5, &reg, 1U, GD_BUS_TIMEOUT_MS);
+    if (count > 0U) {
+        (void)HAL_SPI_Receive(&hspi5, rx, count, GD_BUS_TIMEOUT_MS);
+    }
+    HAL_GPIO_WritePin(WRX_DCX_GPIO_Port, WRX_DCX_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(CSX_GPIO_Port, CSX_Pin, GPIO_PIN_SET);
+
+    for (uint8_t i = 0U; i < count; i++) {
+        result |= ((uint32_t)rx[i]) << (8U * i);
+    }
+    return result;
+}
+
+void LCD_Delay(uint32_t Delay)
+{
+    HAL_Delay(Delay);
+}
+
+/* ==========================================================================
+ * ST BSP STMPE811 I2C3 Link Callbacks
+ * ========================================================================== */
+
+static void Platform_I2c3Recover(void)
+{
+    (void)HAL_I2C_DeInit(&hi2c3);
+    MX_I2C3_Init();
+}
+
+void IOE_Init(void)
+{
+    if (HAL_I2C_GetState(&hi2c3) == HAL_I2C_STATE_RESET) {
+        MX_I2C3_Init();
+    }
+}
+
+void IOE_ITConfig(void)
+{
+    /* Touch controller is polled once per 60 Hz frame; interrupts stay disabled. */
+}
+
+void IOE_Delay(uint32_t delay)
+{
+    HAL_Delay(delay);
+}
+
+void IOE_Write(uint8_t addr, uint8_t reg, uint8_t value)
+{
+    if (HAL_I2C_Mem_Write(&hi2c3, addr, reg, I2C_MEMADD_SIZE_8BIT,
+                          &value, 1U, GD_BUS_TIMEOUT_MS) != HAL_OK) {
+        Platform_I2c3Recover();
+    }
+}
+
+uint8_t IOE_Read(uint8_t addr, uint8_t reg)
+{
+    uint8_t value = 0U;
+
+    if (HAL_I2C_Mem_Read(&hi2c3, addr, reg, I2C_MEMADD_SIZE_8BIT,
+                         &value, 1U, GD_BUS_TIMEOUT_MS) != HAL_OK) {
+        Platform_I2c3Recover();
+        return 0U;
+    }
+    return value;
+}
+
+uint16_t IOE_ReadMultiple(uint8_t addr, uint8_t reg, uint8_t *buffer, uint16_t length)
+{
+    if (HAL_I2C_Mem_Read(&hi2c3, addr, reg, I2C_MEMADD_SIZE_8BIT,
+                         buffer, length, GD_BUS_TIMEOUT_MS) != HAL_OK) {
+        Platform_I2c3Recover();
+        return 1U;
+    }
+    return 0U;
+}
+
+/* ==========================================================================
+ * LTDC Line/VSync Hook
+ * ========================================================================== */
+
+void HAL_LTDC_LineEventCallback(LTDC_HandleTypeDef *hltdc_ptr)
+{
+    (void)HAL_LTDC_ProgramLineEvent(hltdc_ptr, GD_LTDC_VSYNC_LINE);
+    Platform_OnVSyncISR();
+}
+
+void Platform_OnVSyncISR(void)
+{
+    g_vsync_pending = true;
+    g_vsync_count++;
+}
+
+/* ==========================================================================
+ * Public Platform HAL API
+ * ========================================================================== */
+
+void Platform_Init(void)
+{
+    /* Deselect shared SPI5 peripherals before display initialization. */
+    Platform_EnsureSpi5ExclusiveForLcd();
+    HAL_GPIO_WritePin(CSX_GPIO_Port, CSX_Pin, GPIO_PIN_SET);
+
+    /* Enable ARM Cortex-M4 DWT cycle counter for microsecond profiling. */
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0U;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+    /* Configure ILI9341 panel controller over SPI5 in RGB+DE interface mode. */
+    ili9341_Init();
+    ili9341_DisplayOn();
+
+    /* Arm LTDC line event interrupt for deterministic ~59.89 Hz frame pacing. */
+    g_vsync_pending = false;
+    (void)HAL_LTDC_ProgramLineEvent(&hltdc, GD_LTDC_VSYNC_LINE);
+}
+
+void Platform_WaitVSync(void)
+{
+    uint32_t start_ms = HAL_GetTick();
+
+    while (!g_vsync_pending || ((LTDC->SRCR & LTDC_SRCR_VBR) != 0U)) {
+        if ((HAL_GetTick() - start_ms) >= GD_BUS_TIMEOUT_MS) {
+            break;
+        }
+        __WFI();
+    }
+    g_vsync_pending = false;
+}
+
+uint32_t Platform_GetCycles(void)
+{
+    return DWT->CYCCNT;
+}
+
+uint32_t Platform_CyclesToUs(uint32_t cycles)
+{
+    return cycles / 180U;
+}
+
+void Platform_SetLTDCBufferAddress(uint32_t fb_addr)
+{
+    LTDC_Layer1->CFBAR = fb_addr;
+    LTDC->SRCR = LTDC_SRCR_VBR;
+}
+
+bool Platform_ReadUserButton(void)
+{
+    return (HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin) == GPIO_PIN_SET);
+}
+
+
+/* ==========================================================================
+ * Section 2: Display Driver (320x240 SRAM Canvas & SDRAM Rotation Swap)
+ * ========================================================================== */
 
 #define GD_COLOR_KEY_MAGENTA  0xF81FU
 
@@ -417,4 +639,305 @@ void Display_Present(void)
     __DSB();
     Platform_SetLTDCBufferAddress(next_addr);
     g_front_buf ^= 1U;
+}
+
+
+/* ==========================================================================
+ * Section 3: Input Driver (PA0 Button & STMPE811 Resistive Touch)
+ * ========================================================================== */
+
+#define GD_TS_I2C_ADDR  0x82U
+
+static bool     g_ts_ready       = false;
+static bool     g_prev_jump      = false;
+static bool     g_prev_touch     = false;
+static int16_t  g_last_tx        = 0;
+static int16_t  g_last_ty        = 0;
+static uint16_t g_last_raw_x     = 0U;
+static uint16_t g_last_raw_y     = 0U;
+
+/**
+ * @brief Convert raw 12-bit STMPE811 coordinates (ISC-RevD STM32F429I-DISC1)
+ *        into active 320x240 landscape pixel coordinates.
+ */
+static void Input_MapRawToLandscape(uint16_t raw_x, uint16_t raw_y,
+                                    int16_t *out_lx, int16_t *out_ly)
+{
+    int32_t y_corr;
+    int32_t x_corr;
+    int32_t px;
+    int32_t py;
+    int32_t lx;
+    int32_t ly;
+
+    /* Clamp and scale STMPE811 Y to physical portrait Y (0..319). */
+    y_corr = (int32_t)raw_y;
+    if (y_corr > 3700) {
+        y_corr = 3700;
+    } else if (y_corr < 180) {
+        y_corr = 180;
+    }
+    py = (3700 - y_corr) / 11;
+    if (py < 0) {
+        py = 0;
+    } else if (py >= (int32_t)GD_LCD_PHYS_H) {
+        py = (int32_t)GD_LCD_PHYS_H - 1;
+    }
+
+    /* Scale STMPE811 X to physical portrait X (0..239). */
+    x_corr = (raw_x <= 3000U) ? (3870 - (int32_t)raw_x) : (3800 - (int32_t)raw_x);
+    px = x_corr / 15;
+    if (px < 0) {
+        px = 0;
+    } else if (px >= (int32_t)GD_LCD_PHYS_W) {
+        px = (int32_t)GD_LCD_PHYS_W - 1;
+    }
+
+    if (!Display_GetOrientation()) {
+        /* 90 deg CCW (Mini-USB on LEFT): lx = py, ly = 239 - px */
+        lx = py;
+        ly = ((int32_t)GD_SCREEN_H - 1) - px;
+    } else {
+        /* 90 deg CW (Mini-USB on RIGHT): lx = 319 - py, ly = px */
+        lx = ((int32_t)GD_SCREEN_W - 1) - py;
+        ly = px;
+    }
+
+    *out_lx = (int16_t)lx;
+    *out_ly = (int16_t)ly;
+}
+
+void Input_Init(void)
+{
+    uint16_t chip_id;
+
+    g_prev_jump  = false;
+    g_prev_touch = false;
+    g_last_tx    = 0;
+    g_last_ty    = 0;
+    g_last_raw_x = 0U;
+    g_last_raw_y = 0U;
+    g_ts_ready   = false;
+
+    chip_id = stmpe811_ts_drv.ReadID(GD_TS_I2C_ADDR);
+    if (chip_id == STMPE811_ID) {
+        stmpe811_ts_drv.Init(GD_TS_I2C_ADDR);
+        stmpe811_ts_drv.Start(GD_TS_I2C_ADDR);
+        g_ts_ready = true;
+    }
+}
+
+void Input_Poll(gd_input_t *out, bool hud_consumed)
+{
+    bool jump_now;
+    bool touch_now = false;
+
+    (void)hud_consumed;
+    if (out == NULL) {
+        return;
+    }
+
+    /* Gameplay jump/fly is driven strictly by onboard Blue User Button (PA0). */
+    jump_now = Platform_ReadUserButton();
+    out->jump_held    = jump_now;
+    out->jump_pressed = (jump_now && !g_prev_jump);
+    g_prev_jump = jump_now;
+
+    if (g_ts_ready && (stmpe811_ts_drv.DetectTouch(GD_TS_I2C_ADDR) != 0U)) {
+        uint16_t rx = 0U;
+        uint16_t ry = 0U;
+        stmpe811_ts_drv.GetXY(GD_TS_I2C_ADDR, &rx, &ry);
+        g_last_raw_x = rx;
+        g_last_raw_y = ry;
+        Input_MapRawToLandscape(rx, ry, &g_last_tx, &g_last_ty);
+        touch_now = true;
+    }
+
+    out->touch_down     = touch_now;
+    out->touch_pressed  = (touch_now && !g_prev_touch);
+    out->touch_released = (!touch_now && g_prev_touch);
+    out->touch_x        = g_last_tx;
+    out->touch_y        = g_last_ty;
+    g_prev_touch = touch_now;
+}
+
+bool Input_HitTest(const gd_input_t *in, int16_t x, int16_t y, int16_t w, int16_t h)
+{
+    if ((in == NULL) || (!in->touch_down)) {
+        return false;
+    }
+    return ((in->touch_x >= x) && (in->touch_x < (x + w)) &&
+            (in->touch_y >= y) && (in->touch_y < (y + h)));
+}
+
+
+
+/* ==========================================================================
+ * Section 4: Save Store (RAM Cache; Flash Sector 23 Pending)
+ * ========================================================================== */
+
+/**
+ * Milestone 1 RAM-backed save cache (Bank 2 Sector 23 Flash persistence
+ * will be enabled in Milestone 2 while preserving this exact API).
+ */
+static gd_save_data_t g_save_cache;
+static bool           g_save_ready = false;
+
+void Save_Init(void)
+{
+    (void)memset(&g_save_cache, 0, sizeof(g_save_cache));
+    g_save_cache.flip180 = false;
+    g_save_ready         = true;
+}
+
+void Save_Get(gd_save_data_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    if (!g_save_ready) {
+        Save_Init();
+    }
+    *out = g_save_cache;
+}
+
+bool Save_UpdateProgress(uint8_t level_id, uint8_t best_pct, bool is_practice, uint8_t new_coins_mask)
+{
+    bool changed = false;
+
+    if (!g_save_ready) {
+        Save_Init();
+    }
+    if (level_id >= GD_LEVEL_COUNT) {
+        return false;
+    }
+    if (best_pct > 100U) {
+        best_pct = 100U;
+    }
+
+    if (is_practice) {
+        if (best_pct > g_save_cache.practice_pct[level_id]) {
+            g_save_cache.practice_pct[level_id] = best_pct;
+            changed = true;
+        }
+    } else {
+        if (best_pct > g_save_cache.normal_pct[level_id]) {
+            g_save_cache.normal_pct[level_id] = best_pct;
+            changed = true;
+        }
+    }
+
+    uint8_t masked = (uint8_t)(new_coins_mask & 0x07U);
+    if ((g_save_cache.coins_mask[level_id] | masked) != g_save_cache.coins_mask[level_id]) {
+        g_save_cache.coins_mask[level_id] |= masked;
+        changed = true;
+    }
+
+    return changed;
+}
+
+bool Save_SetFlip180(bool flip180)
+{
+    if (!g_save_ready) {
+        Save_Init();
+    }
+    if (g_save_cache.flip180 == flip180) {
+        return false;
+    }
+    g_save_cache.flip180 = flip180;
+    return true;
+}
+
+
+/* ==========================================================================
+ * Section 5: Audio Engine Skeleton (Hardware-Agnostic)
+ * ========================================================================== */
+
+/**
+ * Hardware-Agnostic Audio Engine Skeleton
+ *
+ * The game loop and physics call the public API (Audio_PlayTrack, Audio_PlaySfx,
+ * Audio_SetPaused, Audio_StopTrack, Audio_ServiceMixer). Once the external audio
+ * device model is chosen (e.g. PAM8403/LM386 on DAC_OUT2 PA5, I2S DAC, PWM
+ * buzzer, or serial MP3 module), replace the backend hooks below without touching
+ * gameplay or UI code.
+ */
+
+#define GD_AUDIO_BACKEND_NONE  0U
+#define GD_AUDIO_BACKEND       GD_AUDIO_BACKEND_NONE
+
+typedef struct {
+    bool          initialized;
+    gd_track_id_t active_track;
+    bool          track_playing;
+    bool          track_loop;
+    bool          paused;
+    gd_sfx_id_t   last_sfx;
+    uint32_t      sfx_trigger_count;
+    uint32_t      underrun_count;
+} gd_audio_state_t;
+
+static gd_audio_state_t g_audio_state = {0};
+
+void Audio_Init(void)
+{
+    g_audio_state.initialized       = true;
+    g_audio_state.active_track      = TRACK_MENU;
+    g_audio_state.track_playing     = false;
+    g_audio_state.track_loop        = true;
+    g_audio_state.paused            = false;
+    g_audio_state.last_sfx          = SFX_LEVEL_ENTER;
+    g_audio_state.sfx_trigger_count = 0U;
+    g_audio_state.underrun_count    = 0U;
+}
+
+void Audio_PlayTrack(gd_track_id_t track, bool loop)
+{
+    if ((uint32_t)track >= (uint32_t)TRACK_COUNT) {
+        return;
+    }
+    g_audio_state.active_track  = track;
+    g_audio_state.track_loop    = loop;
+    g_audio_state.track_playing = true;
+    g_audio_state.paused        = false;
+}
+
+void Audio_StopTrack(void)
+{
+    g_audio_state.track_playing = false;
+    g_audio_state.paused        = false;
+}
+
+void Audio_SetPaused(bool paused)
+{
+    g_audio_state.paused = paused;
+}
+
+void Audio_PlaySfx(gd_sfx_id_t sfx)
+{
+    if ((uint32_t)sfx >= (uint32_t)SFX_COUNT) {
+        return;
+    }
+    g_audio_state.last_sfx = sfx;
+    g_audio_state.sfx_trigger_count++;
+}
+
+void Audio_ServiceMixer(void)
+{
+    /* No-op while GD_AUDIO_BACKEND == GD_AUDIO_BACKEND_NONE. */
+}
+
+void Audio_OnDmaHalfCompleteISR(void)
+{
+    /* Hook for circular DMA half-transfer interrupt when DAC/I2S backend is enabled. */
+}
+
+void Audio_OnDmaFullCompleteISR(void)
+{
+    /* Hook for circular DMA full-transfer interrupt when DAC/I2S backend is enabled. */
+}
+
+uint32_t Audio_GetUnderrunCount(void)
+{
+    return g_audio_state.underrun_count;
 }

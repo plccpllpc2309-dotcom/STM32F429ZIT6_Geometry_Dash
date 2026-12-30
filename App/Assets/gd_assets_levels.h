@@ -1,7 +1,7 @@
 #ifndef GD_ASSETS_LEVELS_H
 #define GD_ASSETS_LEVELS_H
 
-#include "level_data.h"
+#include "gd_game.h"
 
 #ifdef __cplusplus
 extern "C" {
